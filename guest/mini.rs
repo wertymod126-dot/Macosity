@@ -10,6 +10,7 @@ impl Copy for i32 {}
 impl Copy for u8 {}
 impl Copy for f64 {}
 impl Copy for usize {}
+impl<T: Copy, const N: usize> Copy for [T; N] {}
 impl<T: PointeeSized> Copy for *const T {}
 impl<T: PointeeSized> Copy for *mut T {}
 #[lang = "sync"] pub unsafe trait Sync {}

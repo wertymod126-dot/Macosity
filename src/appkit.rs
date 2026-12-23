@@ -1,6 +1,6 @@
 // Mac interface classes (NSWindow, NSButton, ...) backed by real Windows controls.
 use crate::objc::*;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 
 type Hwnd = usize;
@@ -47,7 +47,19 @@ const USERDATA: i32 = -21;
 const STYLE: i32 = -16;
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-unsafe fn text(o: Id) -> String { if o.is_null() { String::new() } else { (*o).text.to_string_lossy().into_owned() } }
+unsafe fn text(o: Id) -> String { if o.is_null() { String::new() } else { cstring(o).to_string_lossy().into_owned() } }
+// Strings written in the program's code (@"...") are ready-made objects in the file.
+#[repr(C)] struct ConstantString { isa: usize, flags: u32, data: *const u8, len: usize }
+unsafe fn constant(o: Id) -> Option<&'static ConstantString> {
+    ((*o).isa == class("__NSCFConstantString")).then(|| &*(o as *const ConstantString))
+}
+unsafe fn cstring(o: Id) -> CString {
+    let Some(k) = constant(o) else { return nat(o).text.clone() };
+    let bytes = if k.flags & 0x10 != 0 { // stored as UTF-16
+        String::from_utf16_lossy(std::slice::from_raw_parts(k.data as *const u16, k.len)).into_bytes()
+    } else { std::slice::from_raw_parts(k.data, k.len).to_vec() };
+    CString::new(bytes).unwrap_or_default()
+}
 fn px(v: f64) -> i32 { (v * unsafe { GetDpiForSystem() } as f64 / 96.0).round() as i32 }
 
 /// Creates the built-in classes. Must run before the Mac program starts.
@@ -62,12 +74,14 @@ pub unsafe fn install() {
     }
     let object = class!("NSObject": std::ptr::null_mut(), {
         class_method c"alloc" => alloc, class_method c"new" => alloc, class_method c"class" => same,
+        method c"class" => class_of, method c"isKindOfClass:" => is_kind_method,
         method c"init" => same, method c"retain" => same, method c"autorelease" => same, method c"release" => nothing,
         method c"respondsToSelector:" => responds,
     });
     class!("NSString": object, {
         class_method c"stringWithUTF8String:" => string_with, method c"UTF8String" => utf8, method c"length" => length,
     });
+    class!("__NSCFConstantString": class("NSString"), {});
     class!("NSFont": object, { class_method c"systemFontOfSize:" => font_of_size });
     class!("NSApplication": object, {
         class_method c"sharedApplication" => shared_app, method c"run" => run, method c"terminate:" => terminate,
@@ -94,14 +108,22 @@ pub unsafe fn install() {
 unsafe extern "sysv64" fn alloc(c: *mut Class, _: Sel) -> Id { new_object(c) }
 unsafe extern "sysv64" fn same(o: Id, _: Sel) -> Id { o }
 unsafe extern "sysv64" fn nothing(_: Id, _: Sel) {}
+unsafe extern "sysv64" fn class_of(o: Id, _: Sel) -> *mut Class { (*o).isa }
+unsafe extern "sysv64" fn is_kind_method(o: Id, _: Sel, c: *mut Class) -> bool { is_kind_of(o, c) }
 unsafe extern "sysv64" fn yes(_: Id, _: Sel) -> bool { true }
 unsafe extern "sysv64" fn responds(o: Id, _: Sel, s: Sel) -> bool { find(o, s).is_some() }
 unsafe extern "sysv64" fn string_with(c: *mut Class, _: Sel, p: *const c_char) -> Id {
-    let o = new_object(c); (*o).text = CStr::from_ptr(p).to_owned(); o
+    let o = new_object(c); nat(o).text = CStr::from_ptr(p).to_owned(); o
 }
-unsafe extern "sysv64" fn utf8(o: Id, _: Sel) -> *const c_char { (*o).text.as_ptr() }
+unsafe extern "sysv64" fn utf8(o: Id, _: Sel) -> *const c_char {
+    match constant(o) {
+        Some(k) if k.flags & 0x10 == 0 => k.data as *const c_char,
+        Some(_) => cstring(o).into_raw(),
+        None => nat(o).text.as_ptr(),
+    }
+}
 unsafe extern "sysv64" fn length(o: Id, _: Sel) -> usize { text(o).encode_utf16().count() }
-unsafe extern "sysv64" fn font_of_size(c: *mut Class, _: Sel, size: f64) -> Id { let o = new_object(c); (*o).font = size; o }
+unsafe extern "sysv64" fn font_of_size(c: *mut Class, _: Sel, size: f64) -> Id { let o = new_object(c); nat(o).font = size; o }
 
 // ---- NSApplication
 unsafe extern "sysv64" fn shared_app(c: *mut Class, _: Sel) -> Id {
@@ -110,7 +132,7 @@ unsafe extern "sysv64" fn shared_app(c: *mut Class, _: Sel) -> Id {
 }
 unsafe extern "sysv64" fn terminate(_: Id, _: Sel, _sender: Id) { crate::libsystem::quit(0) }
 unsafe extern "sysv64" fn run(app: Id, _: Sel) {
-    let (delegate, launched) = ((*app).target as Id, sel(c"applicationDidFinishLaunching:"));
+    let (delegate, launched) = (nat(app).target as Id, sel(c"applicationDidFinishLaunching:"));
     if !delegate.is_null() && find(delegate, launched).is_some() { send(delegate, launched, std::ptr::null_mut()); }
     let mut m: Msg = std::mem::zeroed();
     while GetMessageW(&mut m, 0, 0, 0) > 0 {
@@ -139,32 +161,32 @@ unsafe extern "sysv64" fn init_window(o: Id, _: Sel, r: Rect, mask: usize, _back
     AdjustWindowRectExForDpi(&mut w, style, 0, 0, GetDpiForSystem());
     let d = i32::MIN; // let Windows choose the position
     let title = wide(&text(o));
-    (*o).hwnd = CreateWindowExW(0, name.as_ptr(), title.as_ptr(), style, d, d, w.r - w.l, w.b - w.t, 0, 0, 0, std::ptr::null());
-    if (*o).hwnd == 0 { fail(format!("could not create window: {}", std::io::Error::last_os_error())); }
-    SetWindowLongPtrW((*o).hwnd, USERDATA, o as isize);
+    nat(o).hwnd = CreateWindowExW(0, name.as_ptr(), title.as_ptr(), style, d, d, w.r - w.l, w.b - w.t, 0, 0, 0, std::ptr::null());
+    if nat(o).hwnd == 0 { fail(format!("could not create window: {}", std::io::Error::last_os_error())); }
+    SetWindowLongPtrW(nat(o).hwnd, USERDATA, o as isize);
     OPEN_WINDOWS.fetch_add(1, Relaxed);
     let v = new_object(class("NSView"));
-    (*v).hwnd = (*o).hwnd;
-    (*v).frame = Rect { x: 0.0, y: 0.0, ..r };
-    (*o).content = v as usize;
+    nat(v).hwnd = nat(o).hwnd;
+    nat(v).frame = Rect { x: 0.0, y: 0.0, ..r };
+    nat(o).content = v as usize;
     o
 }
-unsafe extern "sysv64" fn content_view(o: Id, _: Sel) -> Id { (*o).content as Id }
+unsafe extern "sysv64" fn content_view(o: Id, _: Sel) -> Id { nat(o).content as Id }
 unsafe extern "sysv64" fn center(o: Id, _: Sel) {
     let mut r = WinRect::default();
-    GetWindowRect((*o).hwnd, &mut r);
+    GetWindowRect(nat(o).hwnd, &mut r);
     let (x, y) = ((GetSystemMetrics(0) - (r.r - r.l)) / 2, (GetSystemMetrics(1) - (r.b - r.t)) / 2);
-    SetWindowPos((*o).hwnd, 0, x, y.max(0), 0, 0, 1 | 4);
+    SetWindowPos(nat(o).hwnd, 0, x, y.max(0), 0, 0, 1 | 4);
 }
-unsafe extern "sysv64" fn show(o: Id, _: Sel, _sender: Id) { ShowWindow((*o).hwnd, 5); SetForegroundWindow((*o).hwnd); }
-unsafe extern "sysv64" fn close(o: Id, _: Sel) { SendMessageW((*o).hwnd, 0x10, 0, 0); }
+unsafe extern "sysv64" fn show(o: Id, _: Sel, _sender: Id) { ShowWindow(nat(o).hwnd, 5); SetForegroundWindow(nat(o).hwnd); }
+unsafe extern "sysv64" fn close(o: Id, _: Sel) { SendMessageW(nat(o).hwnd, 0x10, 0, 0); }
 
 unsafe extern "system" fn window_proc(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
     match m {
         // A button was clicked: send its action message to its target.
         0x111 if l != 0 && (w >> 16) & 0xffff == 0 => {
             let b = GetWindowLongPtrW(l as Hwnd, USERDATA) as Id;
-            if !b.is_null() && (*b).action != 0 { send((*b).target as Id, (*b).action as Sel, b); }
+            if !b.is_null() && nat(b).action != 0 { send(nat(b).target as Id, nat(b).action as Sel, b); }
             0
         }
         0x138 => GetStockObject(0) as isize, // white background behind labels
@@ -179,66 +201,66 @@ unsafe extern "system" fn window_proc(h: Hwnd, m: u32, w: usize, l: isize) -> is
 }
 
 // ---- NSView and controls
-unsafe extern "sysv64" fn init_frame(o: Id, _: Sel, r: Rect) -> Id { (*o).frame = r; o }
+unsafe extern "sysv64" fn init_frame(o: Id, _: Sel, r: Rect) -> Id { nat(o).frame = r; o }
 unsafe extern "sysv64" fn add_subview(parent: Id, _: Sel, child: Id) {
     if child.is_null() { return; }
-    (*parent).children.push(child as usize);
-    if (*parent).hwnd != 0 { realize(child, parent); }
+    nat(parent).children.push(child as usize);
+    if nat(parent).hwnd != 0 { realize(child, parent); }
 }
 // Macs measure up from the bottom left corner, Windows down from the top left.
 unsafe fn place(o: Id, parent_height: f64) -> [i32; 4] {
-    let r = (*o).frame;
+    let r = nat(o).frame;
     [px(r.x), px(parent_height - r.y - r.h), px(r.w), px(r.h)]
 }
 unsafe fn realize(o: Id, parent: Id) {
     let (kind, style) = if is_kind(o, "NSButton") { ("BUTTON", 0x0001_0000) }
         else if is_kind(o, "NSTextField") { ("STATIC", 0x80) }
         else { ("MacLayerWindow", 0) };
-    let [x, y, w, h] = place(o, (*parent).frame.h);
+    let [x, y, w, h] = place(o, nat(parent).frame.h);
     let (kind, label) = (wide(kind), wide(&shown_text(o)));
-    (*o).hwnd = CreateWindowExW(0, kind.as_ptr(), label.as_ptr(), 0x5000_0000 | style, x, y, w, h, (*parent).hwnd, 0, 0, std::ptr::null());
-    if (*o).hwnd == 0 { fail(format!("could not create control: {}", std::io::Error::last_os_error())); }
-    SetWindowLongPtrW((*o).hwnd, USERDATA, o as isize);
-    (*o).content = parent as usize;
+    nat(o).hwnd = CreateWindowExW(0, kind.as_ptr(), label.as_ptr(), 0x5000_0000 | style, x, y, w, h, nat(parent).hwnd, 0, 0, std::ptr::null());
+    if nat(o).hwnd == 0 { fail(format!("could not create control: {}", std::io::Error::last_os_error())); }
+    SetWindowLongPtrW(nat(o).hwnd, USERDATA, o as isize);
+    nat(o).content = parent as usize;
     apply_font(o);
     apply_align(o);
-    for i in 0..(*o).children.len() { let c = (&(*o).children)[i] as Id; realize(c, o); }
+    for i in 0..nat(o).children.len() { let c = (&nat(o).children)[i] as Id; realize(c, o); }
 }
 // Windows buttons treat & as a shortcut marker, so it has to be doubled.
 unsafe fn shown_text(o: Id) -> String { let t = text(o); if is_kind(o, "NSButton") { t.replace('&', "&&") } else { t } }
 unsafe fn apply_font(o: Id) {
     let face = wide("Segoe UI");
-    let f = CreateFontW(-px((*o).font), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    SendMessageW((*o).hwnd, 0x30, f, 1);
+    let f = CreateFontW(-px(nat(o).font), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    SendMessageW(nat(o).hwnd, 0x30, f, 1);
 }
 unsafe fn apply_align(o: Id) {
     if !is_kind(o, "NSTextField") { return; }
-    let win = match (*o).align { 1 => 2, 2 => 1, _ => 0 }; // Intel Mac: 1 right, 2 centre. Windows: the reverse.
-    SetWindowLongPtrW((*o).hwnd, STYLE, (GetWindowLongPtrW((*o).hwnd, STYLE) & !3) | win);
+    let win = match nat(o).align { 1 => 2, 2 => 1, _ => 0 }; // Intel Mac: 1 right, 2 centre. Windows: the reverse.
+    SetWindowLongPtrW(nat(o).hwnd, STYLE, (GetWindowLongPtrW(nat(o).hwnd, STYLE) & !3) | win);
 }
 unsafe extern "sysv64" fn set_frame(o: Id, _: Sel, r: Rect) {
-    (*o).frame = r;
-    let parent = (*o).content as Id;
-    if (*o).hwnd != 0 && !parent.is_null() {
-        let [x, y, w, h] = place(o, (*parent).frame.h);
-        SetWindowPos((*o).hwnd, 0, x, y, w, h, 4);
+    nat(o).frame = r;
+    let parent = nat(o).content as Id;
+    if nat(o).hwnd != 0 && !parent.is_null() {
+        let [x, y, w, h] = place(o, nat(parent).frame.h);
+        SetWindowPos(nat(o).hwnd, 0, x, y, w, h, 4);
     }
 }
 unsafe extern "sysv64" fn set_text(o: Id, _: Sel, s: Id) {
     if s.is_null() { return; }
-    (*o).text = (*s).text.clone();
-    if (*o).hwnd != 0 { let t = wide(&shown_text(o)); SetWindowTextW((*o).hwnd, t.as_ptr()); }
+    nat(o).text = cstring(s);
+    if nat(o).hwnd != 0 { let t = wide(&shown_text(o)); SetWindowTextW(nat(o).hwnd, t.as_ptr()); }
 }
-unsafe extern "sysv64" fn string_value(o: Id, _: Sel) -> Id { let s = new_object(class("NSString")); (*s).text = (*o).text.clone(); s }
-unsafe extern "sysv64" fn set_target(o: Id, _: Sel, t: Id) { (*o).target = t as usize; }
-unsafe extern "sysv64" fn set_action(o: Id, _: Sel, a: Sel) { (*o).action = a as usize; }
-unsafe extern "sysv64" fn set_font(o: Id, _: Sel, f: Id) { if !f.is_null() { (*o).font = (*f).font; if (*o).hwnd != 0 { apply_font(o); } } }
-unsafe extern "sysv64" fn set_align(o: Id, _: Sel, a: isize) { (*o).align = a; if (*o).hwnd != 0 { apply_align(o); } }
+unsafe extern "sysv64" fn string_value(o: Id, _: Sel) -> Id { let s = new_object(class("NSString")); nat(s).text = nat(o).text.clone(); s }
+unsafe extern "sysv64" fn set_target(o: Id, _: Sel, t: Id) { nat(o).target = t as usize; }
+unsafe extern "sysv64" fn set_action(o: Id, _: Sel, a: Sel) { nat(o).action = a as usize; }
+unsafe extern "sysv64" fn set_font(o: Id, _: Sel, f: Id) { if !f.is_null() { nat(o).font = nat(f).font; if nat(o).hwnd != 0 { apply_font(o); } } }
+unsafe extern "sysv64" fn set_align(o: Id, _: Sel, a: isize) { nat(o).align = a; if nat(o).hwnd != 0 { apply_align(o); } }
 unsafe extern "sysv64" fn button_with(c: *mut Class, _: Sel, title: Id, target: Id, action: Sel) -> Id {
     let o = new_object(c);
-    if !title.is_null() { (*o).text = (*title).text.clone(); }
-    (*o).target = target as usize; (*o).action = action as usize; o
+    if !title.is_null() { nat(o).text = cstring(title); }
+    nat(o).target = target as usize; nat(o).action = action as usize; o
 }
 unsafe extern "sysv64" fn label_with(c: *mut Class, _: Sel, s: Id) -> Id {
-    let o = new_object(c); if !s.is_null() { (*o).text = (*s).text.clone(); } o
+    let o = new_object(c); if !s.is_null() { nat(o).text = cstring(s); } o
 }

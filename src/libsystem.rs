@@ -12,9 +12,13 @@ pub fn lookup(name: &str) -> Option<usize> {
         "_putchar" => putchar as *const () as usize,
         "_write" => write as *const () as usize,
         "_strlen" => strlen as *const () as usize,
+        "_memset" => memset as *const () as usize,
+        "_memcpy" | "_memmove" => memmove as *const () as usize,
         "_malloc" => malloc as *const () as usize,
         "_free" => free as *const () as usize,
         "_getpid" => getpid as *const () as usize,
+        "___stack_chk_guard" => stack_guard(),
+        "___stack_chk_fail" => stack_check_failed as *const () as usize,
         "_exit" => exit as *const () as usize,
         _ => return None,
     })
@@ -26,6 +30,15 @@ pub fn quit(code: i32) -> ! {
 }
 fn out(b: &[u8]) -> i32 { if std::io::stdout().write_all(b).is_ok() { b.len() as i32 } else { -1 } }
 
+// Compilers place this secret number on the stack and check it before returning, to
+// catch buffer overruns. It is random on each run and its lowest byte is zero.
+fn stack_guard() -> usize {
+    use std::hash::{BuildHasher, RandomState};
+    static GUARD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    GUARD.get_or_init(|| RandomState::new().hash_one(0) as usize & !0xff) as *const usize as usize
+}
+unsafe extern "sysv64" fn stack_check_failed() -> ! { crate::objc::fail("the program overran a buffer and was stopped".into()) }
+
 unsafe extern "sysv64" fn exit(code: i32) -> ! { quit(code) }
 unsafe extern "sysv64" fn getpid() -> i32 { std::process::id() as i32 }
 unsafe extern "sysv64" fn strlen(s: *const i8) -> usize { CStr::from_ptr(s).to_bytes().len() }
@@ -36,6 +49,9 @@ unsafe extern "sysv64" fn write(fd: i32, p: *const u8, n: usize) -> isize {
     let ok = match fd { 1 => out(b) >= 0 && std::io::stdout().flush().is_ok(), 2 => std::io::stderr().write_all(b).is_ok(), _ => false };
     if ok { n as isize } else { -1 }
 }
+
+unsafe extern "sysv64" fn memset(p: *mut u8, v: i32, n: usize) -> *mut u8 { std::ptr::write_bytes(p, v as u8, n); p }
+unsafe extern "sysv64" fn memmove(to: *mut u8, from: *const u8, n: usize) -> *mut u8 { std::ptr::copy(from, to, n); to }
 
 // The block size is kept in the 16 bytes before the pointer, so free() can find it.
 unsafe extern "sysv64" fn malloc(n: usize) -> *mut u8 {

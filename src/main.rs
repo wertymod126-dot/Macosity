@@ -38,7 +38,7 @@ fn run(path: &str, args: &[String], verbose: bool) -> Res<i32> {
     if u32a(&f, 12)? != 2 { return Err("not an executable program".into()); }
 
     // 1. Read the load commands.
-    let (mut segs, mut entry, mut fixups) = (Vec::new(), None, None);
+    let (mut segs, mut entry, mut fixups, mut sections) = (Vec::new(), None, None, Vec::new());
     let mut o = 32;
     for _ in 0..u32a(&f, 16)? {
         let (cmd, size) = (u32a(&f, o)?, u32a(&f, o + 4)? as usize);
@@ -51,6 +51,12 @@ fn run(path: &str, args: &[String], verbose: bool) -> Res<i32> {
                     vmaddr: u64a(&f, o + 24)?, vmsize: u64a(&f, o + 32)?,
                     fileoff: u64a(&f, o + 40)?, filesize: u64a(&f, o + 48)?, prot: u32a(&f, o + 60)?,
                 });
+                for i in 0..u32a(&f, o + 64)? as usize {
+                    let at = o + 72 + i * 80;
+                    let raw: [u8; 16] = bytes(&f, at)?;
+                    sections.push((String::from_utf8_lossy(&raw).trim_end_matches('\0').to_string(),
+                        u64a(&f, at + 32)?, u64a(&f, at + 40)?, u32a(&f, at + 64)? & 0xff));
+                }
             }
             0x8000_0028 => entry = Some(u64a(&f, o + 8)?),
             0x8000_0034 => fixups = Some(u32a(&f, o + 8)? as usize),
@@ -79,9 +85,19 @@ fn run(path: &str, args: &[String], verbose: bool) -> Res<i32> {
     }
 
     // 3. Fix pointers, and connect macOS functions to our Windows versions.
+    unsafe { appkit::install() };
     if let Some(h) = fixups { apply_fixups(&f, h, image, base, verbose)?; }
 
-    // 4. Set memory permissions, then jump to the program's main().
+    // 4. Register the classes stored in the program.
+    let mut img = objc::Image { start: mem as usize, size: total, sections: Vec::new() };
+    for (name, addr, size, kind) in sections {
+        let at = addr.checked_sub(base).filter(|a| a.checked_add(size).is_some_and(|e| e <= total as u64));
+        let at = at.ok_or_else(|| format!("section {name} is outside the program"))?;
+        img.sections.push(objc::Section { name, addr: mem as usize + at as usize, size: size as usize, kind });
+    }
+    let loads = unsafe { img.register(verbose) };
+
+    // 5. Set memory permissions, then jump to the program's main().
     for s in segs.iter().filter(|s| s.vmaddr >= base && s.vmsize > 0) {
         let p = match s.prot & 7 { 0 => 1, 1 => 2, 2 | 3 => 4, 4 | 5 => 0x20, _ => 0x40 };
         let mut old = 0;
@@ -98,8 +114,13 @@ fn run(path: &str, args: &[String], verbose: bool) -> Res<i32> {
     let empty = [std::ptr::null::<i8>()];
     type Main = unsafe extern "sysv64" fn(i32, *const *const i8, *const *const i8, *const *const i8) -> i32;
     let main: Main = unsafe { std::mem::transmute(mem.add(entry as usize)) };
-    unsafe { appkit::install() };
     if verbose { eprintln!("[load] starting program\n"); }
+    unsafe {
+        img.start(loads, |f| {
+            let f: Main = std::mem::transmute(f);
+            f(owned.len() as i32, argv.as_ptr(), empty.as_ptr(), empty.as_ptr());
+        });
+    }
     Ok(unsafe { main(owned.len() as i32, argv.as_ptr(), empty.as_ptr(), empty.as_ptr()) })
 }
 
